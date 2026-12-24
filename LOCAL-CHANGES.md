@@ -1,6 +1,6 @@
 ## 上游自动同步
 
-每 6 小时检查 baibai-git/ST-BaiBai-image 的 main，也可在 GitHub Actions 的「同步柏宝绘上游」中手动运行。基线为 .github/upstream-base 中的提交。只合并基线之后的源码差异，保留增强版主页与更新地址，重新测试和构建 dist 后快进推送。不强制覆盖 main。
+每周一北京时间 08:23（UTC 00:23）检查 baibai-git/ST-BaiBai-image 的 main，也可在 GitHub Actions 的「同步柏宝绘上游」中手动运行。基线为 .github/upstream-base 中的提交。只合并基线之后的源码差异，保留增强版主页与更新地址，重新测试和构建 dist 后快进推送。不强制覆盖 main。
 
 冲突、增强功能检查失败、测试或发布失败时请查看 Actions 日志和 Issue。人工合并时，在同一提交把基线更新到实际合入的上游提交，并重新构建 dist。仅同步仓库，不会直接修改酒馆安装目录。
 
