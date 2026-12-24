@@ -1,0 +1,111 @@
+name: 同步柏宝绘上游
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/upstream-sync.yml', '.github/sync.py']
+permissions: {}
+concurrency:
+  group: sync-baibai-main
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'TerriaLynnn/ST-BaiBai-Image-enhanced' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      tip: ${{ steps.merge.outputs.tip }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: merge
+        name: 检查并三方合并上游源码
+        run: python3 .github/sync.py
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        if: steps.merge.outputs.changed == 'true' || github.event_name != 'schedule'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: 安装锁定依赖、类型检查、测试并重新构建
+        if: steps.merge.outputs.changed == 'true' || github.event_name != 'schedule'
+        run: |
+          npm install --global pnpm@10.20.0
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm build
+          git diff --exit-code -- . ':!dist'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          name: built-plugin
+          path: |
+            dist/index.js
+            dist/index.js.map
+            dist/index.css
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: 独立复核源码，不在写入环境执行上游代码
+        env:
+          TIP: ${{ needs.check.outputs.tip }}
+        run: python3 .github/sync.py "$TIP"
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: built-plugin
+          path: ${{ runner.temp }}/built
+      - name: 校验增强版产物并快进更新 main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIP: ${{ needs.check.outputs.tip }}
+        run: |
+          for file in index.js index.css index.js.map; do
+            test -s "$RUNNER_TEMP/built/$file"
+            cp "$RUNNER_TEMP/built/$file" "dist/$file"
+          done
+          grep -Fq 'TerriaLynnn/ST-BaiBai-Image-enhanced/main/manifest.json' dist/index.js
+          grep -Fq 'builtinArtistPreviews' dist/index.js
+          grep -Fq '设为当前画师串封面' dist/index.js
+          git add -- dist/index.js dist/index.css dist/index.js.map
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "sync: baibai-git/ST-BaiBai-image @ $TIP"
+          gh auth setup-git
+          git push origin HEAD:refs/heads/main
+  notify:
+    needs: [check, publish]
+    if: always() && (needs.check.result == 'failure' || needs.publish.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps:
+      - name: 同一上游提交只创建一次提醒
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TIP: ${{ needs.check.outputs.tip }}
+        run: |
+          title="[上游同步] 需要人工检查 ${TIP:-连接或配置异常}"
+          existing=$(gh issue list --state open --limit 100 --json title --jq '.[].title')
+          if ! grep -Fxq "$title" <<< "$existing"; then
+            gh issue create --title "$title" --body "自动同步已停止，未强制覆盖增强版。请查看[运行日志]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)，检查冲突、测试或权限问题。处理后可手动重跑。"
+          fi
