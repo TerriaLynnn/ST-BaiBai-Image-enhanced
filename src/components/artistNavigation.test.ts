@@ -4,7 +4,9 @@ import * as Vue from 'vue';
 import { createRenderer, h, markRaw, nextTick, reactive, ssrContextKey } from 'vue';
 import { compileScript, compileTemplate, parse } from 'vue/compiler-sfc';
 import BbiSelect from './BbiSelect.vue';
-import NaiArtistManager from '@/pages/backend/panels/NaiArtistManager.vue';
+import NaiArtistLibrary from '@/pages/backend/panels/NaiArtistLibrary.vue';
+import PickerComponent from '@/pages/backend/panels/NaiArtistPicker.vue';
+vi.mock('@/pages/backend/panels/ArtistTile.vue', () => ({ default: (_: unknown, { attrs }: any) => h('tile', attrs) }));
 import { settings } from '@/state/settings';
 
 vi.mock('@/components/Icon.vue', () => ({ default: () => null }));
@@ -21,7 +23,9 @@ vi.mock('@/components/ModalMask.vue', async () => {
 vi.mock('@/state/ui', () => ({ modalHost: null }));
 vi.mock('@/state/settings', async () => {
   const { reactive } = await import('vue');
-  return { settings: reactive({ nai: { artistPresets: [], activeArtistId: '' } }), newNaiArtist: vi.fn() };
+  const nai = reactive({ artistPresets: [], plans: [{ id: 'active', artistId: '' }, { id: 'editing', artistId: '' }] });
+  const naiArtistFor = (plan: { artistId: string }) => ({ id: plan.artistId });
+  return { settings: { nai }, newNaiArtist: vi.fn(), naiArtistFor, activeNaiArtist: () => naiArtistFor(nai.plans[0]) };
 });
 vi.mock('vue', async importOriginal => ({
   ...await importOriginal<typeof import('vue')>(), vModelText: {}, vModelCheckbox: {},
@@ -37,9 +41,11 @@ function clientComponent(component: any, file: string) {
   return { ...component, render: new Function('Vue', template.code)(Vue) };
 }
 const Select = clientComponent(BbiSelect, './BbiSelect.vue');
-const Manager = clientComponent(NaiArtistManager, '../pages/backend/panels/NaiArtistManager.vue');
+const Picker = clientComponent(PickerComponent, '../pages/backend/panels/NaiArtistPicker.vue');
+const Manager = clientComponent(NaiArtistLibrary, '../pages/backend/panels/NaiArtistLibrary.vue');
 
 interface TestNode {
+  dataset: { artistId: unknown };
   type: string;
   props: Record<string, any>;
   children: TestNode[];
@@ -56,6 +62,7 @@ interface TestNode {
   querySelector: (selector: string) => TestNode | null;
 }
 function find(root: TestNode, selector: string): TestNode[] {
+  if (selector === '[data-artist-id]') return find(root, 'tile');
   const matches = selector.startsWith('.')
     ? selector.slice(1).split('.').every(c => String(root.props.class ?? '').split(' ').includes(c))
     : root.type === selector;
@@ -63,6 +70,7 @@ function find(root: TestNode, selector: string): TestNode[] {
 }
 function node(type: string): TestNode {
   const result: TestNode = {
+    get dataset() { return { artistId: result.props['data-artist-id'] }; },
     type, props: {}, children: [], parent: null, scrollTop: 0, clientHeight: type === 'ul' ? 240 : 400, clientTop: 1, offsetHeight: 120,
     // 模拟 scrollIntoView 连带滚动宿主页面；此前实现会因此立即关闭菜单。
     scrollIntoView: vi.fn(() => listeners.get('scroll')?.({ composedPath: () => [] })), focus: vi.fn(),
@@ -77,7 +85,7 @@ function node(type: string): TestNode {
         return { top, bottom: top + 34, left: 20, width: 180 };
       }
       return {
-        top: type === 'button' || String(result.props.class ?? '').includes('am-scroll') ? 100 : 1500,
+        top: type === 'button' || String(result.props.class ?? '').includes('-scroll') ? 100 : 1500,
         bottom: 134, left: 20, width: 180,
       };
     },
@@ -140,7 +148,7 @@ beforeEach(() => {
   settings.nai.artistPresets = Array.from({ length: 50 }, (_, i) => ({
     id: `art_${i}`, name: `Artist ${i}`, prompt: 'artist:a', quality: '', negative: '',
   }));
-  settings.nai.activeArtistId = 'art_49';
+  settings.nai.plans[0].artistId = 'art_49';
 });
 afterEach(() => { app?.unmount(); vi.unstubAllGlobals(); });
 
@@ -242,25 +250,31 @@ describe('current artist navigation', () => {
     expect(find(root, '.bbi-select-menu')).toHaveLength(0);
   });
 
+  it('uses the edited plan instead of the active plan in the picker', async () => {
+    settings.nai.plans[1].artistId = 'art_20';
+    settings.nai.plans[0].artistId = '';
+    mount(() => h(Picker, { open: true, planId: 'editing' }));
+    await nextTick();
+    await nextTick();
+    expect(find(root, '.pk-scroll')[0].scrollTop).toBe(1260);
+  });
+
   it('centers the active library card on reopen and resets to the top when no artist is used', async () => {
     const state = reactive({ open: false });
     mount(() => h(Manager, { open: state.open }));
     state.open = true;
     await nextTick();
     await nextTick();
-    let area = find(root, '.am-scroll')[0];
-    const active = find(root, '.am-card.is-active')[0];
-    expect(active).toBeDefined();
+    let area = find(root, '.al-scroll')[0];
     expect(area.scrollTop).toBe(1260);
-    expect(settings.nai.activeArtistId).toBe('art_49');
+    expect(settings.nai.plans[0].artistId).toBe('art_49');
     state.open = false;
     await nextTick();
-    settings.nai.activeArtistId = '';
+    settings.nai.plans[0].artistId = '';
     state.open = true;
     await nextTick();
     await nextTick();
-    area = find(root, '.am-scroll')[0];
+    area = find(root, '.al-scroll')[0];
     expect(area.scrollTop).toBe(0);
-    expect(find(root, '.am-card.is-active')).toHaveLength(0);
   });
 });

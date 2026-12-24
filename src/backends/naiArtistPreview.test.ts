@@ -6,7 +6,7 @@ import { makeJpegThumbnail } from '@/st/imageFile';
 import { ARTIST_PREVIEW_FOLDER, deleteUserImage, uploadUserImage } from '@/st/images';
 
 vi.mock('@/state/settings', () => ({
-  settings: { nai: { artistPresets: [], builtinArtistPreviews: {}, activeArtistId: '' } },
+  settings: { nai: { artistPresets: [], builtinArtistPreviews: {}, plans: [{ artistId: '' }] } },
 }));
 vi.mock('@/st/imageFile', () => ({ makeJpegThumbnail: vi.fn() }));
 vi.mock('@/st/images', () => ({
@@ -43,13 +43,13 @@ describe('artist covers', () => {
   it('saves a builtin cover without modifying its recipe or switching artists', async () => {
     const builtin = BUILTIN_NAI_ARTISTS[0];
     const original = { ...builtin };
-    settings.nai.activeArtistId = builtin.id;
+    settings.nai.plans[0].artistId = builtin.id;
     await saveArtistPreview(builtin, '/generated.png');
     expect(settings.nai.builtinArtistPreviews?.[builtin.id]).toBe('/cover.jpg');
     expect(artistPreviewSrc(builtin)).toMatch(/^\/cover.jpg\?v=/);
     expect(builtin).toEqual(original);
     expect(settings.nai.artistPresets).toEqual([artist]);
-    expect(settings.nai.activeArtistId).toBe(builtin.id);
+    expect(settings.nai.plans[0].artistId).toBe(builtin.id);
   });
 
   it('keeps the previous cover and clears busy state on upload failure', async () => {
@@ -64,7 +64,7 @@ describe('artist covers', () => {
     vi.mocked(makeJpegThumbnail).mockReturnValue(new Promise(resolve => { finish = resolve; }));
     const saving = saveArtistPreview(artist, '/generated.png');
     await expect(saveArtistPreview(artist, '/other.png')).rejects.toThrow('正在保存');
-    settings.nai.activeArtistId = BUILTIN_NAI_ARTISTS[0].id;
+    settings.nai.plans[0].artistId = BUILTIN_NAI_ARTISTS[0].id;
     finish('data:image/jpeg;base64,thumbnail');
     await saving;
     expect(artist.previewPath).toBe('/cover.jpg');

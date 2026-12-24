@@ -30,7 +30,7 @@ const expanded = ref(props.open);
     <div class="bbi-collapsible-outer">
       <div class="bbi-collapsible-inner">
         <div class="bbi-collapsible-body">
-          <slot />
+          <slot :expanded="expanded" />
         </div>
       </div>
     </div>

@@ -1,10 +1,24 @@
 import { describe, expect, it } from 'vitest';
 
-import { autoTagProfile, buildAutoTagMessages, expandNlSections } from '@/autoTag/prompt';
+import {
+  autoTagProfile,
+  buildAutoTagMessages,
+  buildPresetWorldInfoScanPrompts,
+  expandNlSections,
+} from '@/autoTag/prompt';
 import {
   activeComfyPreset,
+  activeNaiPlan,
+  BUILTIN_COMFY_CINEMATIC_ID,
+  BUILTIN_COMFY_NSFW_ID,
+  BUILTIN_COMFY_PROMPT_SETS,
+  BUILTIN_NAI_CINEMATIC_ID,
+  BUILTIN_NAI_NSFW_ID,
+  BUILTIN_NAI_PROMPT_SETS,
   DEFAULT_NAI_V5_SPEC,
   DEFAULT_NAI_V5_THINKING,
+  newComfyPromptSet,
+  newNaiPromptSet,
   settings,
   type AutoTagPrompts,
   type AutoTagSettings,
@@ -26,6 +40,52 @@ function prompts(overrides: Partial<AutoTagPrompts> = {}): AutoTagPrompts {
     naiV5Thinking: '',
     ...overrides,
   };
+}
+
+/**
+ * ComfyUI 的规范与思维链不在 autoTag.prompts 里了(那两个键只剩迁移来源):
+ * 装一套用户提示词并让当前方案引用它。返回复位函数(settings 是模块级单例)。
+ */
+function useComfyPromptSet(texts: { spec?: string; thinking?: string }): () => void {
+  const preset = activeComfyPreset();
+  const saved = { promptSetId: preset.promptSetId, kind: preset.kind, sets: settings.comfyui.promptSets };
+  const set = { ...newComfyPromptSet('illustration', '测试'), spec: texts.spec ?? '', thinking: texts.thinking ?? '' };
+  settings.comfyui.promptSets = [...saved.sets, set];
+  preset.kind = 'illustration';
+  preset.promptSetId = set.id;
+  return () => {
+    settings.comfyui.promptSets = saved.sets;
+    preset.promptSetId = saved.promptSetId;
+    preset.kind = saved.kind;
+  };
+}
+
+/**
+ * NAI 4.5/V5 的规范与思维链同样已迁入 nai.promptSets(由当前方案 promptSetId 引用):
+ * 装一套用户提示词并让当前方案引用它。返回复位函数。
+ */
+function useNaiPromptSet(texts: { spec?: string; thinking?: string }): () => void {
+  const plan = activeNaiPlan();
+  const saved = { promptSetId: plan.promptSetId, sets: settings.nai.promptSets };
+  const set = { ...newNaiPromptSet('测试'), spec: texts.spec ?? '', thinking: texts.thinking ?? '' };
+  settings.nai.promptSets = [...saved.sets, set];
+  plan.promptSetId = set.id;
+  return () => {
+    settings.nai.promptSets = saved.sets;
+    plan.promptSetId = saved.promptSetId;
+  };
+}
+
+/**
+ * 去掉恒置顶的破限词(messages[0])后的全部系统消息 = 后端书写规范 + 任务协议 + 思维链。
+ * 破限词是内置 NVWA 核心,自带「成年人」等字样;要锁「某后端专属条款别漏进另一后端」
+ * 的断言必须绕开它,否则不管规范写成什么都红。
+ */
+function backendSpecAndThinking(messages: { content: string }[]): string {
+  return messages
+    .slice(1)
+    .map(m => m.content)
+    .join('\n');
 }
 
 function context(): STContext {
@@ -281,7 +341,7 @@ describe('auto tag prompt', () => {
     // 配角只写「弯腰换鞋」不写表情词 → tag 里他没有表情。角色行必须逐人写全英文词。
     expect(thinkingMsg?.content).toContain('配角也要写全');
     expect(thinkingMsg?.content).toContain('这一行没有表情词');
-    expect(thinkingMsg?.content).toContain('每个在场角色都各有一个绑定到自己的表情词和视线词');
+    expect(thinkingMsg?.content).toContain('每个入画角色都各有一个绑定到自己的表情词和视线词');
     // 超限重选必须发生在 E 段,不能等到第三层「让位」——那几块槽位是白写的。
     expect(thinkingMsg?.content).toContain('写出 P 列表之前先数一遍');
     expect(thinkingMsg?.content).toContain('这一层只核对、不改决定');
@@ -308,9 +368,15 @@ describe('auto tag prompt', () => {
       maxImages: 2,
       retryCount: 1,
       autoGenerate: true,
-      prompts: prompts({ comfyThinking: '自定义清单' }),
+      prompts: prompts(),
     };
-    const messages = await buildAutoTagMessages(context(), 1, options, null);
+    const restore = useComfyPromptSet({ thinking: '自定义清单' });
+    let messages: Awaited<ReturnType<typeof buildAutoTagMessages>>;
+    try {
+      messages = await buildAutoTagMessages(context(), 1, options, null);
+    } finally {
+      restore();
+    }
 
     expect(messages.some(m => m.content.includes('自定义清单'))).toBe(true);
     expect(messages.some(m => m.content.includes('输出前思考清单'))).toBe(false);
@@ -329,13 +395,13 @@ describe('auto tag prompt', () => {
       retryCount: 1,
       autoGenerate: true,
       prompts: prompts({
-        comfyThinking: 'COMFY-CHECKLIST',
         naiThinking: 'NAI-CHECKLIST',
-        naiV5Thinking: 'NAIV5-CHECKLIST',
       }),
     };
     const oldBackend = settings.defaultBackend;
-    const oldModel = settings.nai.model;
+    const oldModel = activeNaiPlan().model;
+    const restoreComfySet = useComfyPromptSet({ thinking: 'COMFY-CHECKLIST' });
+    const restoreNaiSet = useNaiPromptSet({ thinking: 'NAIV5-CHECKLIST' });
     try {
       const cases = [
         { backend: 'comfyui', model: oldModel, want: 'COMFY-CHECKLIST' },
@@ -349,7 +415,7 @@ describe('auto tag prompt', () => {
       const all = ['COMFY-CHECKLIST', 'NAI-CHECKLIST', 'NAIV5-CHECKLIST'];
       for (const { backend, model, want } of cases) {
         settings.defaultBackend = backend;
-        settings.nai.model = model;
+        activeNaiPlan().model = model;
         const messages = await buildAutoTagMessages(context(), 1, options, null);
         const text = messages.map(m => m.content).join('\n');
         for (const marker of all) {
@@ -363,7 +429,9 @@ describe('auto tag prompt', () => {
       }
     } finally {
       settings.defaultBackend = oldBackend;
-      settings.nai.model = oldModel;
+      activeNaiPlan().model = oldModel;
+      restoreNaiSet();
+      restoreComfySet();
     }
   });
 
@@ -381,7 +449,7 @@ describe('auto tag prompt', () => {
       prompts: prompts(),
     };
     const oldBackend = settings.defaultBackend;
-    const oldModel = settings.nai.model;
+    const oldModel = activeNaiPlan().model;
     try {
       // ComfyUI:身份 tag 定词 + 括号转义提醒 + negative 条件自查(只有 Comfy 工作流会有
       // negative 键);Comfy spec 无 NSFW 条款,思维链也不加。
@@ -407,36 +475,36 @@ describe('auto tag prompt', () => {
       // NAI 4 系:身份 tag 不转义 + 显式 NSFW 解剖落点(从有变无的回归,此处补回)。
       // 负面词由后端按模型固定附加,AI 不写 negative——不该有 negative 条件自查。
       settings.defaultBackend = 'nai';
-      settings.nai.model = 'nai-diffusion-4-5-full';
-      text = (await buildAutoTagMessages(context(), 1, options, null))
-        .map(m => m.content)
-        .join('\n');
+      activeNaiPlan().model = 'nai-diffusion-4-5-full';
+      const nai45 = await buildAutoTagMessages(context(), 1, options, null);
+      text = nai45.map(m => m.content).join('\n');
       expect(text).toContain('判定为同人时同一行定出最终身份 tag 词');
       expect(text).toContain('不转义圆括号');
       expect(text).toContain('若正文明确为显式 NSFW 场景');
       expect(text).toContain('若本图是显式 NSFW 场景');
       expect(text).not.toContain('若本图协议含 negative 键');
-      expect(text).not.toContain('成年人');
+      // 「成年人」是 Comfy 专属成年自查条款的标记词;破限词(NVWA 核心)自身就含这个词,
+      // 故只查后端规范与思维链(messages[0] 恒为破限词)。
+      expect(backendSpecAndThinking(nai45)).not.toContain('成年人');
       // NAI 侧用户没有白痘问题,不引入这条禁令。
       expect(text).not.toContain('白皙肤色词');
       expect(text).not.toContain('白皙词一律禁止');
 
       // NAI V5:身份 tag 落点是 characters[].tag 首位;NSFW 按 Base/角色块分工;
       // contentRule 明令禁止 negative tags,不该有 negative 条件自查。
-      settings.nai.model = 'nai-diffusion-5-full';
-      text = (await buildAutoTagMessages(context(), 1, options, null))
-        .map(m => m.content)
-        .join('\n');
+      activeNaiPlan().model = 'nai-diffusion-5-full';
+      const nai5 = await buildAutoTagMessages(context(), 1, options, null);
+      text = nai5.map(m => m.content).join('\n');
       expect(text).toContain('身份 tag 必须写进档案');
       expect(text).toContain('每个同人角色的身份 tag 都逐字照抄自档案 fandom 字段');
       expect(text).toContain('若正文明确为显式 NSFW 场景');
       expect(text).toContain('若本图是显式 NSFW 场景');
       expect(text).not.toContain('若本图协议含 negative 键');
-      expect(text).not.toContain('成年人');
+      expect(backendSpecAndThinking(nai5)).not.toContain('成年人');
       expect(text).not.toContain('白皙肤色词');
     } finally {
       settings.defaultBackend = oldBackend;
-      settings.nai.model = oldModel;
+      activeNaiPlan().model = oldModel;
     }
   });
 
@@ -453,10 +521,10 @@ describe('auto tag prompt', () => {
       prompts: prompts(),
     };
     const oldBackend = settings.defaultBackend;
-    const oldModel = settings.nai.model;
+    const oldModel = activeNaiPlan().model;
     try {
       settings.defaultBackend = 'nai';
-      settings.nai.model = 'nai-diffusion-5-full';
+      activeNaiPlan().model = 'nai-diffusion-5-full';
       const messages = await buildAutoTagMessages(context(), 1, options, null);
       const text = messages.map(m => m.content).join('\n');
 
@@ -496,7 +564,7 @@ describe('auto tag prompt', () => {
       expect(text).toContain('槽位里不许退回 school uniform、dress、pantyhose 这种笼统孤立词');
     } finally {
       settings.defaultBackend = oldBackend;
-      settings.nai.model = oldModel;
+      activeNaiPlan().model = oldModel;
     }
   });
 
@@ -515,10 +583,10 @@ describe('auto tag prompt', () => {
       prompts: prompts(),
     };
     const oldBackend = settings.defaultBackend;
-    const oldModel = settings.nai.model;
+    const oldModel = activeNaiPlan().model;
     try {
       settings.defaultBackend = 'nai';
-      settings.nai.model = 'nai-diffusion-5-full';
+      activeNaiPlan().model = 'nai-diffusion-5-full';
       const messages = await buildAutoTagMessages(context(), 1, options, null);
       const text = messages.map(m => m.content).join('\n');
 
@@ -553,7 +621,7 @@ describe('auto tag prompt', () => {
       expect(text).toContain('participates in no matching at all');
 
       // 人数按取景框算;缺档不能成为裁掉核心互动参与者的理由。
-      expect(text).toContain('number of people visible inside this frame');
+      expect(text).toContain('number of people fully visible inside this frame');
       expect(text).toContain('a missing profile is never a reason to reject a moment or crop that participant out');
 
       // C 段连坐:名单放宽后,不排除【一次性】会让模型给一次性对手维护服装时间线——
@@ -566,7 +634,7 @@ describe('auto tag prompt', () => {
       expect(text).not.toContain('"tag":"2girls, classroom, sunset, medium shot"');
     } finally {
       settings.defaultBackend = oldBackend;
-      settings.nai.model = oldModel;
+      activeNaiPlan().model = oldModel;
     }
   });
 
@@ -584,10 +652,10 @@ describe('auto tag prompt', () => {
         prompts: prompts(),
       };
       const oldBackend = settings.defaultBackend;
-      const oldModel = settings.nai.model;
+      const oldModel = activeNaiPlan().model;
       try {
         settings.defaultBackend = 'nai';
-        settings.nai.model = model;
+        activeNaiPlan().model = model;
         const messages = await buildAutoTagMessages(context(), 1, options, null);
         const contract = messages.find(m => m.content.startsWith('你是严谨的剧情画面规划'))!.content;
         const thinking = messages.find(m => m.content.startsWith('【输出前思考清单】'))!.content;
@@ -600,23 +668,24 @@ describe('auto tag prompt', () => {
         expect(contract).toContain('主要角色依据设定与剧情判断，不等同于所有已建档角色');
         expect(contract).toContain('仅仅在场不构成入画理由');
         expect(contract).toContain('Anonymous crowds visible in the frame remain in Base');
-        expect(selection).toContain('优先选择突出玩家主角或主要角色的画面');
+        // 规范与思维链统一指向任务协议的出场角色策略,避免与非 auto 策略冲突
+        expect(selection).toContain('严格按任务协议的出场角色策略执行');
         expect(selection).toContain('不以有无档案或是否有名字给候选加减分');
-        expect(selection).toContain('先确定本图要突出的主体与核心互动，再决定谁入镜');
+        expect(selection).toContain('先确定本图要突出的主体与核心互动，再按出场角色策略决定谁入镜');
         expect(selection).toContain('若人群本身承载核心互动则保留');
         expect(thinking).toContain('清点名单不是入画名单');
         expect(thinking).toContain('每个本图可见的个体角色各写一块');
         expect(thinking).toContain('入画时才在他自己的角色块里补外貌');
-        expect(thinking).toContain('没有为了减人数破坏核心互动，也没有把无关在场者补进画面');
+        expect(thinking).toContain('画面遵守任务协议的出场角色策略并保持 E 段选定的主体和核心互动');
         expect(thinking).not.toContain('每个在场角色各');
         expect(thinking).not.toContain('入画资格只看正文是否写他在场');
         expect(spec).toContain('Only include them when the chosen frame needs the crowd');
-        expect(spec).toContain('Other people or crowds may remain off-screen');
+        expect(spec).toContain('Decide who appears in frame according to the cast strategy in the task contract');
         expect(spec).toContain('Keep an unnamed participant when needed to show the core interaction');
         expect(spec).not.toContain('an extra body in Base costs a little rendering polish');
       } finally {
         settings.defaultBackend = oldBackend;
-        settings.nai.model = oldModel;
+        activeNaiPlan().model = oldModel;
       }
     },
   );
@@ -633,10 +702,10 @@ describe('auto tag prompt', () => {
       prompts: prompts(),
     };
     const oldBackend = settings.defaultBackend;
-    const oldModel = settings.nai.model;
+    const oldModel = activeNaiPlan().model;
     try {
       settings.defaultBackend = 'nai';
-      settings.nai.model = 'nai-diffusion-5-full';
+      activeNaiPlan().model = 'nai-diffusion-5-full';
       const messages = await buildAutoTagMessages(context(), 1, options, null);
       const text = messages.map(m => m.content).join('\n');
 
@@ -655,7 +724,7 @@ describe('auto tag prompt', () => {
       expect(text).toContain('When unsure, write portrait');
     } finally {
       settings.defaultBackend = oldBackend;
-      settings.nai.model = oldModel;
+      activeNaiPlan().model = oldModel;
     }
   });
 
@@ -673,10 +742,10 @@ describe('auto tag prompt', () => {
       prompts: prompts(),
     };
     const oldBackend = settings.defaultBackend;
-    const oldModel = settings.nai.model;
+    const oldModel = activeNaiPlan().model;
     try {
       settings.defaultBackend = 'nai';
-      settings.nai.model = 'nai-diffusion-4-full';
+      activeNaiPlan().model = 'nai-diffusion-4-full';
       const messages = await buildAutoTagMessages(context(), 1, options, null);
       const text = messages.map(m => m.content).join('\n');
 
@@ -699,7 +768,7 @@ describe('auto tag prompt', () => {
       expect(text).not.toContain('eyes closed');
     } finally {
       settings.defaultBackend = oldBackend;
-      settings.nai.model = oldModel;
+      activeNaiPlan().model = oldModel;
     }
   });
 
@@ -780,10 +849,10 @@ describe('auto tag prompt', () => {
       prompts: prompts(),
     };
     const oldBackend = settings.defaultBackend;
-    const oldModel = settings.nai.model;
+    const oldModel = activeNaiPlan().model;
     try {
       settings.defaultBackend = 'nai';
-      settings.nai.model = 'nai-diffusion-5-full';
+      activeNaiPlan().model = 'nai-diffusion-5-full';
       const messages = await buildAutoTagMessages(context(), 1, options, null);
       expect(messages.some(message => message.content.includes('one Base Prompt plus zero or more native Character Prompts'))).toBe(true);
       expect(messages.some(message => message.content.includes('"characters":['))).toBe(true);
@@ -799,7 +868,7 @@ describe('auto tag prompt', () => {
       expect(messages.some(message => message.content.includes('temporary states never enter the profile'))).toBe(true);
     } finally {
       settings.defaultBackend = oldBackend;
-      settings.nai.model = oldModel;
+      activeNaiPlan().model = oldModel;
     }
   });
 
@@ -815,11 +884,11 @@ describe('auto tag prompt', () => {
       prompts: prompts(),
     };
     const oldBackend = settings.defaultBackend;
-    const oldModel = settings.nai.model;
+    const oldModel = activeNaiPlan().model;
     try {
       for (const backend of ['comfyui', 'nai'] as const) {
         settings.defaultBackend = backend;
-        if (backend === 'nai') settings.nai.model = 'nai-diffusion-4-full';
+        if (backend === 'nai') activeNaiPlan().model = 'nai-diffusion-4-full';
         const messages = await buildAutoTagMessages(context(), 1, options, null);
         const spec = messages.find(m => m.content.includes('从重要到次要排列'));
         expect(spec?.content).toContain('动作姿态 → 表情视线 → 场景');
@@ -833,7 +902,7 @@ describe('auto tag prompt', () => {
       }
     } finally {
       settings.defaultBackend = oldBackend;
-      settings.nai.model = oldModel;
+      activeNaiPlan().model = oldModel;
     }
   });
 
@@ -1006,8 +1075,14 @@ describe('自然语言条件段 expandNlSections', () => {
   });
 
   // 内置文本里的标记一旦写错(漏闭合、错拼),整段会连标记带内容原样漏给模型
-  it.each([true, false])('内置 NAI 规范与思维链展开后不留任何标记(nl=%s)', nlOn => {
-    for (const text of [DEFAULT_NAI_V5_SPEC, DEFAULT_NAI_V5_THINKING]) {
+  it.each([true, false])('全部内置 NAI 与 ComfyUI 规范/思维链展开后不留任何标记(nl=%s)', nlOn => {
+    const texts = [
+      DEFAULT_NAI_V5_SPEC,
+      DEFAULT_NAI_V5_THINKING,
+      ...BUILTIN_NAI_PROMPT_SETS.flatMap(set => [set.spec, set.thinking]),
+      ...BUILTIN_COMFY_PROMPT_SETS.flatMap(set => [set.spec, set.thinking]),
+    ];
+    for (const text of texts) {
       expect(expandNlSections(text, nlOn)).not.toMatch(/\{\{[#^/]nl\}\}/);
     }
   });
@@ -1033,21 +1108,33 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
     const preset = activeComfyPreset();
     const saved = {
       backend: settings.defaultBackend,
-      model: settings.nai.model,
-      naiNl: settings.nai.naturalLanguage,
-      naiLock: settings.nai.orientationLock,
+      model: activeNaiPlan().model,
+      naiNl: activeNaiPlan().naturalLanguage,
+      naiLock: activeNaiPlan().orientationLock,
+      naiCast: activeNaiPlan().castMode,
+      naiPromptSet: activeNaiPlan().promptSetId,
+      naiSets: settings.nai.promptSets,
       presetNl: preset.naturalLanguage,
       presetLock: preset.orientationLock,
+      presetCast: preset.castMode,
+      presetPromptSet: preset.promptSetId,
+      comfySets: settings.comfyui.promptSets,
     };
     return {
       preset,
       restore() {
         settings.defaultBackend = saved.backend;
-        settings.nai.model = saved.model;
-        settings.nai.naturalLanguage = saved.naiNl;
-        settings.nai.orientationLock = saved.naiLock;
+        activeNaiPlan().model = saved.model;
+        activeNaiPlan().naturalLanguage = saved.naiNl;
+        activeNaiPlan().orientationLock = saved.naiLock;
+        activeNaiPlan().castMode = saved.naiCast;
+        activeNaiPlan().promptSetId = saved.naiPromptSet;
+        settings.nai.promptSets = saved.naiSets;
         preset.naturalLanguage = saved.presetNl;
         preset.orientationLock = saved.presetLock;
+        preset.castMode = saved.presetCast;
+        preset.promptSetId = saved.presetPromptSet;
+        settings.comfyui.promptSets = saved.comfySets;
       },
     };
   }
@@ -1068,8 +1155,8 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
       const state = snapshot();
       try {
         settings.defaultBackend = 'nai';
-        settings.nai.model = model;
-        settings.nai.naturalLanguage = false;
+        activeNaiPlan().model = model;
+        activeNaiPlan().naturalLanguage = false;
         const messages = await buildAutoTagMessages(context(), 1, options(), null);
         const contract = pick(messages, CONTRACT_MARK);
         const spec = pick(messages, NAI_SPEC_MARK);
@@ -1093,7 +1180,7 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
         // 多角色提示词本身不受开关影响:关的只是 nl,characters[] 照样要
         expect(thinking).toContain('characters[]');
 
-        settings.nai.naturalLanguage = true;
+        activeNaiPlan().naturalLanguage = true;
         const on = (await buildAutoTagMessages(context(), 1, options(), null))
           .map(m => m.content)
           .join('\n');
@@ -1111,18 +1198,21 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
 
   it('自定义规范与思维链同样按开关展开条件段(两个后端各认各的开关)', async () => {
     const state = snapshot();
-    const custom = options({
-      naiV5Spec: 'NAI-SPEC{{#nl}} with-nl{{/nl}}{{^nl}} tag-only{{/nl}}',
-      naiV5Thinking: 'NAI-THINK{{#nl}} with-nl{{/nl}}{{^nl}} tag-only{{/nl}}',
-      comfySpec: 'COMFY-SPEC{{#nl}} with-nl{{/nl}}{{^nl}} tag-only{{/nl}}',
-      comfyThinking: 'COMFY-THINK{{#nl}} with-nl{{/nl}}{{^nl}} tag-only{{/nl}}',
+    const custom = options();
+    const restoreNaiSet = useNaiPromptSet({
+      spec: 'NAI-SPEC{{#nl}} with-nl{{/nl}}{{^nl}} tag-only{{/nl}}',
+      thinking: 'NAI-THINK{{#nl}} with-nl{{/nl}}{{^nl}} tag-only{{/nl}}',
+    });
+    const restoreComfySet = useComfyPromptSet({
+      spec: 'COMFY-SPEC{{#nl}} with-nl{{/nl}}{{^nl}} tag-only{{/nl}}',
+      thinking: 'COMFY-THINK{{#nl}} with-nl{{/nl}}{{^nl}} tag-only{{/nl}}',
     });
     const run = async () =>
       (await buildAutoTagMessages(context(), 1, custom, null)).map(m => m.content).join('\n');
     try {
       settings.defaultBackend = 'nai';
-      settings.nai.model = 'nai-diffusion-4-5-full';
-      settings.nai.naturalLanguage = false;
+      activeNaiPlan().model = 'nai-diffusion-4-5-full';
+      activeNaiPlan().naturalLanguage = false;
       // ComfyUI 那份开着也不该影响 NAI
       state.preset.naturalLanguage = true;
       let text = await run();
@@ -1130,7 +1220,7 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
       expect(text).toContain('NAI-THINK tag-only');
       expect(text).not.toContain('with-nl');
 
-      settings.nai.naturalLanguage = true;
+      activeNaiPlan().naturalLanguage = true;
       text = await run();
       expect(text).toContain('NAI-SPEC with-nl');
       expect(text).toContain('NAI-THINK with-nl');
@@ -1147,6 +1237,44 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
       expect(text).toContain('COMFY-SPEC with-nl');
       expect(text).toContain('COMFY-THINK with-nl');
     } finally {
+      restoreComfySet();
+      restoreNaiSet();
+      state.restore();
+    }
+  });
+
+  it('NAI 不同出图方案可各自选用不同的提示词集,切方案立即切换规范与思维链', async () => {
+    const state = snapshot();
+    const savedPlans = settings.nai.plans;
+    const savedActive = settings.nai.activePlanId;
+    const savedSets = settings.nai.promptSets;
+    try {
+      settings.defaultBackend = 'nai';
+      const setA = { ...newNaiPromptSet('方案 A 提示词'), spec: 'NAI-PLAN-A-SPEC', thinking: 'NAI-PLAN-A-THINK' };
+      const setB = { ...newNaiPromptSet('方案 B 提示词'), spec: 'NAI-PLAN-B-SPEC', thinking: '' };
+      settings.nai.promptSets = [setA, setB];
+      const base = activeNaiPlan();
+      const planA = { ...base, id: 'np_a', name: 'A', model: 'nai-diffusion-5-full' as const, promptSetId: setA.id };
+      const planB = { ...base, id: 'np_b', name: 'B', model: 'nai-diffusion-4-5-full' as const, promptSetId: setB.id };
+      settings.nai.plans = [planA, planB];
+
+      settings.nai.activePlanId = planA.id;
+      let text = (await buildAutoTagMessages(context(), 1, options(), null)).map(m => m.content).join('\n');
+      expect(text).toContain('NAI-PLAN-A-SPEC');
+      expect(text).toContain('NAI-PLAN-A-THINK');
+      expect(text).not.toContain('NAI-PLAN-B-SPEC');
+
+      // 切到方案 B:规范换 B,思维链留空则回落内置默认
+      settings.nai.activePlanId = planB.id;
+      text = (await buildAutoTagMessages(context(), 1, options(), null)).map(m => m.content).join('\n');
+      expect(text).toContain('NAI-PLAN-B-SPEC');
+      expect(text).toContain('输出前思考清单');
+      expect(text).not.toContain('NAI-PLAN-A-SPEC');
+      expect(text).not.toContain('NAI-PLAN-A-THINK');
+    } finally {
+      settings.nai.plans = savedPlans;
+      settings.nai.activePlanId = savedActive;
+      settings.nai.promptSets = savedSets;
       state.restore();
     }
   });
@@ -1156,8 +1284,8 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
     const state = snapshot();
     try {
       settings.defaultBackend = 'nai';
-      settings.nai.model = 'nai-diffusion-4-5-full';
-      settings.nai.orientationLock = 'landscape';
+      activeNaiPlan().model = 'nai-diffusion-4-5-full';
+      activeNaiPlan().orientationLock = 'landscape';
       const contract = pick(await buildAutoTagMessages(context(), 1, options(), null), CONTRACT_MARK);
       expect(contract).toContain('锁定为横图，每张图都填 "landscape"');
       expect(contract).toContain('判据本次不适用');
@@ -1172,7 +1300,7 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
     const state = snapshot();
     try {
       settings.defaultBackend = 'comfyui';
-      settings.nai.orientationLock = 'landscape';
+      activeNaiPlan().orientationLock = 'landscape';
       state.preset.orientationLock = 'portrait';
       let contract = pick(await buildAutoTagMessages(context(), 1, options(), null), CONTRACT_MARK);
       expect(contract).toContain('锁定为竖图，每张图都填 "portrait"');
@@ -1191,29 +1319,293 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
     const state = snapshot();
     try {
       settings.defaultBackend = 'nai';
-      settings.nai.model = 'nai-diffusion-4-5-full';
-      settings.nai.naturalLanguage = true;
-      settings.nai.orientationLock = 'auto';
-      expect(autoTagProfile()).toEqual({ naiCharPrompts: true, nl: true, lockedSize: null });
+      activeNaiPlan().model = 'nai-diffusion-4-5-full';
+      activeNaiPlan().naturalLanguage = true;
+      activeNaiPlan().orientationLock = 'auto';
+      activeNaiPlan().castMode = 'auto';
+      expect(autoTagProfile()).toEqual({
+        naiCharPrompts: true,
+        nl: true,
+        lockedSize: null,
+        comic: false,
+        castMode: 'auto',
+      });
 
-      settings.nai.naturalLanguage = false;
-      settings.nai.orientationLock = 'portrait';
-      expect(autoTagProfile()).toEqual({ naiCharPrompts: true, nl: false, lockedSize: 'portrait' });
+      activeNaiPlan().naturalLanguage = false;
+      activeNaiPlan().orientationLock = 'portrait';
+      activeNaiPlan().castMode = 'char-only';
+      expect(autoTagProfile()).toEqual({
+        naiCharPrompts: true,
+        nl: false,
+        lockedSize: 'portrait',
+        comic: false,
+        castMode: 'char-only',
+      });
 
       // 单串分支(NAI4)的协议本来就不写 nl,开关对它不起作用
-      settings.nai.model = 'nai-diffusion-4-full';
-      settings.nai.naturalLanguage = true;
-      expect(autoTagProfile()).toMatchObject({ naiCharPrompts: false, nl: false });
+      activeNaiPlan().model = 'nai-diffusion-4-full';
+      activeNaiPlan().naturalLanguage = true;
+      expect(autoTagProfile()).toMatchObject({ naiCharPrompts: false, nl: false, castMode: 'char-only' });
 
-      // ComfyUI:自然语言与画幅锁都取当前工作流
+      // ComfyUI:自然语言、画幅锁与出场策略都取当前工作流
       settings.defaultBackend = 'comfyui';
       state.preset.naturalLanguage = true;
       state.preset.orientationLock = 'landscape';
-      expect(autoTagProfile()).toEqual({ naiCharPrompts: false, nl: true, lockedSize: 'landscape' });
+      state.preset.castMode = 'pair';
+      expect(autoTagProfile()).toEqual({
+        naiCharPrompts: false,
+        nl: true,
+        lockedSize: 'landscape',
+        comic: false,
+        castMode: 'pair',
+      });
 
       state.preset.naturalLanguage = false;
       state.preset.orientationLock = 'auto';
-      expect(autoTagProfile()).toEqual({ naiCharPrompts: false, nl: false, lockedSize: null });
+      state.preset.castMode = 'auto';
+      expect(autoTagProfile()).toEqual({
+        naiCharPrompts: false,
+        nl: false,
+        lockedSize: null,
+        comic: false,
+        castMode: 'auto',
+      });
+    } finally {
+      state.restore();
+    }
+  });
+
+  it('漫画方案:协议换成整楼分页 + 分镜,规范与思维链取漫画内置,不看自然语言开关', async () => {
+    const state = snapshot();
+    const savedKind = state.preset.kind;
+    const savedSet = state.preset.promptSetId;
+    try {
+      settings.defaultBackend = 'comfyui';
+      state.preset.kind = 'comic';
+      state.preset.promptSetId = 'builtin_comic';
+      state.preset.naturalLanguage = true;
+      state.preset.orientationLock = 'auto';
+      expect(autoTagProfile()).toMatchObject({ comic: true, nl: false });
+
+      const all = (await buildAutoTagMessages(context(), 1, options(), null)).map(m => m.content).join('\n');
+      expect(all).toContain('你是严谨的漫画分镜师');
+      expect(all).not.toContain(CONTRACT_MARK);
+      expect(all).toContain('"pages":[{"position":"P3"');
+      // 精选改编而非全覆盖:「从头到尾、不跳过」曾让两千字一楼画出 7 页
+      expect(all).toContain('精选改编');
+      expect(all).not.toContain('不跳过中间剧情');
+      // 插画协议的张数区间与 nl 一个都不能漏进来
+      expect(all).not.toContain('images 数量必须');
+      expect(all).not.toContain('"nl":');
+      expect(all).toContain('【MOSS 漫画规范】');
+      expect(all).toContain('逐页分镜');
+      // 建档口径与插画共用
+      expect(all).toContain('建档先于画图');
+
+      state.preset.orientationLock = 'landscape';
+      const locked = (await buildAutoTagMessages(context(), 1, options(), null)).map(m => m.content).join('\n');
+      expect(locked).toContain('"size":"landscape"');
+      expect(locked).toContain('锁定为横页');
+    } finally {
+      state.preset.kind = savedKind;
+      state.preset.promptSetId = savedSet;
+      state.restore();
+    }
+  });
+
+  it('当前预设模式保留虚构创作免责前提，把生图规范与剧情归入 system，末尾只留精简 user 执行指令', async () => {
+    const ctx = context();
+    ctx.chat = [
+      { name: 'Char', is_user: false, is_system: false, mes: '之前 AI 楼' },
+      { name: 'User', is_user: true, is_system: false, mes: '中间用户楼' },
+      { name: 'Char', is_user: false, is_system: false, mes: '目标正文' },
+    ];
+    ctx.characterId = 0;
+    ctx.characters = [{ name: 'Char', avatar: 'char.png', description: '不应重复装配的角色卡' }];
+    const opts = options({ jailbreak: '不应出现的插件破限' });
+
+    const messages = await buildAutoTagMessages(
+      ctx,
+      2,
+      opts,
+      null,
+      undefined,
+      null,
+      '',
+      undefined,
+      'current-preset',
+    );
+    const prompt = messages.map(message => message.content).join('\n\n');
+    const lastMessage = messages[messages.length - 1];
+
+    expect(prompt).not.toContain('不应出现的插件破限');
+    expect(prompt).not.toContain('不应重复装配的角色卡');
+    expect(prompt).not.toContain('停止角色扮演');
+    expect(prompt).not.toContain('<blend>');
+    expect(prompt).toContain('COMPANION ILLUSTRATION METADATA MODE');
+    expect(prompt).toContain('完整沿用当前预设中的虚构创作身份');
+    expect(prompt).toContain('<readonly_story_source>');
+    expect(prompt).toContain('你是严谨的剧情画面规划与生图提示词编写员');
+    expect(prompt).toContain('之前 AI 楼');
+    expect(prompt).toContain('中间用户楼');
+    expect(prompt).toContain('目标正文 ⟦P1⟧');
+    expect(messages.slice(0, -1).every(m => m.role === 'system')).toBe(true);
+    expect(lastMessage.role).toBe('user');
+    expect(lastMessage.content).toContain('不续写故事');
+    expect(lastMessage.content).toContain('仅针对上方「目标正文」');
+    expect(lastMessage.content).toContain('"images"');
+
+    const wiPrompts = buildPresetWorldInfoScanPrompts(ctx, 2, opts.contextMessages);
+    expect(wiPrompts).toEqual([
+      { role: 'assistant', content: '之前 AI 楼' },
+      { role: 'user', content: '中间用户楼' },
+      { role: 'assistant', content: '目标正文' },
+    ]);
+  });
+
+  it('选段生成:张数恰好等于组数、position 照抄,不得返回空数组', async () => {
+    const all = (
+      await buildAutoTagMessages(context(), 1, options(), null, undefined, null, '【用户指定画面】', undefined, 'independent', 2)
+    )
+      .map(m => m.content)
+      .join('\n');
+    expect(all).toContain('images 必须恰好 2 张');
+    expect(all).toContain('原样照抄【用户指定画面】');
+    expect(all).toContain('【用户指定画面】');
+    // 整楼口径的区间与「可以返回空数组」一条都不能漏进来:用户点名要画,模型不能交白卷
+    expect(all).not.toContain('images 数量必须在');
+    expect(all).not.toContain('可以返回空数组');
+  });
+
+  it('选段生成 + 漫画:页数恰好等于组数,每页只改编本组', async () => {
+    const state = snapshot();
+    const savedKind = state.preset.kind;
+    const savedSet = state.preset.promptSetId;
+    try {
+      settings.defaultBackend = 'comfyui';
+      state.preset.kind = 'comic';
+      state.preset.promptSetId = 'builtin_comic';
+      const all = (
+        await buildAutoTagMessages(context(), 1, options(), null, undefined, null, '', undefined, 'independent', 3)
+      )
+        .map(m => m.content)
+        .join('\n');
+      expect(all).toContain('pages 必须恰好 3 页');
+      expect(all).toContain('每页只改编本组段落');
+      expect(all).toContain('每页的 position 必须原样照抄');
+      expect(all).not.toContain('一楼正文通常 1～2 页就够');
+    } finally {
+      state.preset.kind = savedKind;
+      state.preset.promptSetId = savedSet;
+      state.restore();
+    }
+  });
+
+  it('内置多套提示词(电影镜头 / 涩图特化)在 NAI 与 ComfyUI 下都能选中,且用户从某套派生后留空回落该套基线', async () => {
+    const state = snapshot();
+    try {
+      // NAI 电影镜头 + 涩图特化
+      settings.defaultBackend = 'nai';
+      activeNaiPlan().model = 'nai-diffusion-5-full';
+      activeNaiPlan().promptSetId = BUILTIN_NAI_CINEMATIC_ID;
+      let all = (await buildAutoTagMessages(context(), 1, options(), null)).map(m => m.content).join('\n');
+      expect(all).toContain('Cinematic Framing');
+      expect(all).toContain('dutch angle');
+      expect(all).toContain('机位与构图');
+
+      activeNaiPlan().promptSetId = BUILTIN_NAI_NSFW_ID;
+      all = (await buildAutoTagMessages(context(), 1, options(), null)).map(m => m.content).join('\n');
+      expect(all).toContain('Sensual & Explicit Focus');
+      expect(all).toContain('anti-euphemism');
+      expect(all).toContain('涩图特化');
+
+      // 从 NAI 涩图特化派生自定义条目,只改规范、思维链留空 → 思维链精准回落涩图特化内置而非标准默认
+      const forkedNai = {
+        ...newNaiPromptSet('我的涩图', BUILTIN_NAI_NSFW_ID),
+        spec: 'CUSTOM-NSFW-SPEC',
+        thinking: '',
+      };
+      settings.nai.promptSets = [...settings.nai.promptSets, forkedNai];
+      activeNaiPlan().promptSetId = forkedNai.id;
+      all = (await buildAutoTagMessages(context(), 1, options(), null)).map(m => m.content).join('\n');
+      expect(all).toContain('CUSTOM-NSFW-SPEC');
+      expect(all).toContain('【输出前思考清单｜涩图特化】');
+
+      // ComfyUI 电影镜头 + 涩图特化 + baseId 留空回落
+      settings.defaultBackend = 'comfyui';
+      state.preset.promptSetId = BUILTIN_COMFY_CINEMATIC_ID;
+      all = (await buildAutoTagMessages(context(), 1, options(), null)).map(m => m.content).join('\n');
+      expect(all).toContain('【ComfyUI 提示词规范｜电影镜头】');
+      expect(all).toContain('【输出前思考清单｜电影镜头】');
+
+      state.preset.promptSetId = BUILTIN_COMFY_NSFW_ID;
+      all = (await buildAutoTagMessages(context(), 1, options(), null)).map(m => m.content).join('\n');
+      expect(all).toContain('【ComfyUI 提示词规范｜涩图特化】');
+      expect(all).toContain('严禁委婉化');
+
+      const forkedComfy = {
+        ...newComfyPromptSet('illustration', '我的电影', BUILTIN_COMFY_CINEMATIC_ID),
+        spec: '',
+        thinking: 'CUSTOM-CINEMATIC-THINK',
+      };
+      settings.comfyui.promptSets = [...settings.comfyui.promptSets, forkedComfy];
+      state.preset.promptSetId = forkedComfy.id;
+      all = (await buildAutoTagMessages(context(), 1, options(), null)).map(m => m.content).join('\n');
+      expect(all).toContain('【ComfyUI 提示词规范｜电影镜头】');
+      expect(all).toContain('CUSTOM-CINEMATIC-THINK');
+    } finally {
+      state.restore();
+    }
+  });
+
+  it('出场角色策略:按 char-only / user-only / pair / group 动态注入点名与 POV 防穿帮条款', async () => {
+    const state = snapshot();
+    try {
+      const ctx = context();
+      ctx.name1 = '阿明';
+      ctx.name2 = '小雪';
+
+      // NAI char-only:点名玩家与主角色,三档 POV + 禁 characters[] 防穿帮
+      settings.defaultBackend = 'nai';
+      activeNaiPlan().model = 'nai-diffusion-5-full';
+      activeNaiPlan().castMode = 'char-only';
+      let contract = pick(await buildAutoTagMessages(ctx, 1, options(), null), CONTRACT_MARK);
+      expect(contract).toContain('【出场策略：仅角色（不含我）】');
+      expect(contract).toContain('玩家主角「阿明」');
+      expect(contract).toContain('主要角色「小雪」');
+      expect(contract).toContain('pov hands');
+      expect(contract).toContain('pov crotch');
+      expect(contract).toContain('禁止为镜头外或仅局部出镜者创建 characters[] 角色块');
+      expect(contract).toContain('不要在唯一角色块里写悬空的 source#/target# 标签');
+      expect(contract).not.toContain('若思维链或后端规范中的默认选人习惯与本策略冲突');
+      expect(contract).toContain('不影响 changes 建档');
+
+      // ComfyUI user-only:只画玩家,且防穿帮口径为单串人数 tag 而非 characters[]
+      settings.defaultBackend = 'comfyui';
+      state.preset.castMode = 'user-only';
+      contract = pick(await buildAutoTagMessages(ctx, 1, options(), null), CONTRACT_MARK);
+      expect(contract).toContain('【出场策略：仅主角（只画我）】');
+      expect(contract).toContain('玩家主角「阿明」');
+      expect(contract).toContain('也不得把镜头外者的固定外貌写进 tag');
+      expect(contract).not.toContain('characters[] 角色块');
+
+      // pair & group
+      state.preset.castMode = 'pair';
+      contract = pick(await buildAutoTagMessages(ctx, 1, options(), null), CONTRACT_MARK);
+      expect(contract).toContain('【出场策略：双人同框优先】');
+      expect(contract).toContain('玩家主角「阿明」');
+      expect(contract).toContain('主要角色「小雪」');
+
+      state.preset.castMode = 'group';
+      contract = pick(await buildAutoTagMessages(ctx, 1, options(), null), CONTRACT_MARK);
+      expect(contract).toContain('【出场策略：群像优先】');
+
+      // 群聊时 groupId 非空:不硬贴 name2,提示非玩家角色
+      ctx.groupId = 'grp_1';
+      state.preset.castMode = 'char-only';
+      contract = pick(await buildAutoTagMessages(ctx, 1, options(), null), CONTRACT_MARK);
+      expect(contract).toContain('及其他在场非玩家角色');
+      expect(contract).not.toContain('主要角色「小雪」');
     } finally {
       state.restore();
     }

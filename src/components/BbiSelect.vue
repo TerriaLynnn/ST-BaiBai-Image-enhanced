@@ -47,14 +47,26 @@ function updateMenuPosition() {
   const below = window.innerHeight - rect.bottom - MENU_GAP - VIEWPORT_MARGIN;
   const upward = below < estimated && rect.top - VIEWPORT_MARGIN > below;
   const space = upward ? rect.top - MENU_GAP - VIEWPORT_MARGIN : below;
+  const maxH = Math.max(96, Math.min(MENU_MAX_HEIGHT, space));
+  // 永远用 top 定位,绝不用 bottom:
+  // ST 在 html 上挂了 -webkit-transform:translateZ(0) 且移动端把 body 设成 position:fixed,
+  // 导致 html 作为 position:fixed 的包含块但高度塌成 0。在此环境下 bottom:Xpx 会被算成
+  // 负的 top(整个菜单飞到视口上方不可见)。向上翻时先按估算高度暂定 top,渲染后用真实高度精修。
   menuStyle.value = {
     left: `${rect.left}px`,
     width: `${rect.width}px`,
-    maxHeight: `${Math.max(96, Math.min(MENU_MAX_HEIGHT, space))}px`,
-    ...(upward
-      ? { top: 'auto', bottom: `${window.innerHeight - rect.top + MENU_GAP}px` }
-      : { top: `${rect.bottom + MENU_GAP}px`, bottom: 'auto' }),
+    maxHeight: `${maxH}px`,
+    top: upward
+      ? `${Math.max(VIEWPORT_MARGIN, rect.top - MENU_GAP - Math.min(estimated, maxH))}px`
+      : `${rect.bottom + MENU_GAP}px`,
+    bottom: 'auto',
   };
+  // 宽度和可用高度变动后，按真实菜单高度对齐触发器。
+  if (upward) void nextTick(() => {
+    if (!open.value || !menu.value || !trigger.value) return;
+    const top = trigger.value.getBoundingClientRect().top - MENU_GAP - menu.value.getBoundingClientRect().height;
+    menuStyle.value.top = Math.max(VIEWPORT_MARGIN, top) + 'px';
+  });
 }
 
 function openMenu() {
